@@ -1229,6 +1229,13 @@ mod tuples {
 
 // SIMD support
 //
+// The types in `core::arch` for which we implement traits are of two kinds:
+// packed SIMD vectors, such as `__m128` and `int8x8_t`, and tuple structs of
+// packed SIMD vectors, such as `int8x8x2_t`. This comment justifies the impls
+// for the former. The impls for the latter are emitted and justified by
+// `impl_for_tuple_struct!`; this comment bears on them only insofar as their
+// fields are packed SIMD vectors.
+//
 // Per the Unsafe Code Guidelines Reference [1]:
 //
 //   Packed SIMD vector types are `repr(simd)` homogeneous tuple-structs
@@ -1295,6 +1302,116 @@ mod tuples {
 #[cfg(feature = "simd")]
 #[cfg_attr(doc_cfg, doc(cfg(feature = "simd")))]
 mod simd {
+    /// Implements `KnownLayout`, `Immutable`, `TryFromBytes`, `FromZeros`,
+    /// `FromBytes`, and `IntoBytes` for the tuple struct `$name`, whose fields
+    /// have the types `$field_ty`.
+    ///
+    /// `$name` and every `$field_ty` must be in scope at the call site.
+    ///
+    /// This macro is safe to call: its `unsafe impl`s rely only on facts which
+    /// its expansion checks at compile time. If one of those facts does not
+    /// hold, the expansion fails to compile.
+    #[allow(unused_macros)] // Not every target emits impls using this macro.
+    macro_rules! impl_for_tuple_struct {
+        ($name:ident($($field_ty:ident),+)) => {
+            const _: () = {
+                // These shadow any items of the same names at the call site, so
+                // that the code below names this crate's items.
+                use crate::{
+                    FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Maybe, TryFromBytes,
+                };
+
+                // Check that `$name` is a tuple struct whose fields have
+                // exactly the types `$($field_ty),+`, and whose constructor is
+                // a safe function which is visible at the call site:
+                // - `$name` is the type of a function pointer's parameter, so
+                //   it is a type. Of the types for which a struct pattern is
+                //   accepted [1], only a struct accepts `$name { .. }`: an enum
+                //   variant is not a type, and a union's pattern must specify a
+                //   field [2].
+                // - The pattern `$name(..)` is only accepted for a value of
+                //   that struct type if `$name` resolves, in the value
+                //   namespace, to that struct's constructor [3].
+                // - That constructor only coerces to a safe function pointer
+                //   of this type if it is a safe function whose parameters,
+                //   which are the struct's fields, have exactly the types
+                //   `$($field_ty),+`.
+                //
+                // [1] Per https://doc.rust-lang.org/1.97.0/reference/patterns.html#r-patterns.struct.namespace:
+                //
+                //   A struct pattern matches against the struct, union, or enum
+                //   variant whose constructor is resolved from
+                //   `PathInExpression` in the type namespace.
+                //
+                // [2] Per https://doc.rust-lang.org/1.97.0/reference/patterns.html#r-patterns.struct.constraint-union:
+                //
+                //   A struct pattern used to match a union must specify exactly
+                //   one field
+                //
+                // [3] Per https://doc.rust-lang.org/1.97.0/reference/patterns.html#r-patterns.tuple-struct.namespace:
+                //
+                //   A tuple struct pattern matches against the tuple struct or
+                //   tuple-like enum variant whose constructor is resolved from
+                //   `PathInExpression` in the value namespace.
+                const _: fn($name, $name) = |$name { .. }, $name(..)| {};
+                const _: fn($($field_ty),+) -> $name = $name;
+
+                // Check that every field of `$name` is `Immutable`,
+                // `FromBytes`, and `IntoBytes`.
+                const _: fn() = || {
+                    fn assert_impls<T: Immutable + FromBytes + IntoBytes>() {}
+                    $(assert_impls::<$field_ty>();)+
+                };
+
+                // Check that `$name` has no padding: its size is the sum of
+                // the sizes of its fields, and all reprs guarantee that fields
+                // do not overlap [4], so every byte of a `$name` is a byte of
+                // one of its fields.
+                //
+                // `struct_padding!` expands to arithmetic which is evaluated at
+                // compile time, where overflow is a compilation error.
+                //
+                // [4] Per https://doc.rust-lang.org/1.97.0/reference/type-layout.html#r-layout.repr.rust.layout.struct:
+                //
+                //   For structs, it is further guaranteed that the fields do
+                //   not overlap.
+                #[allow(clippy::arithmetic_side_effects)]
+                const _: () = const_assert!(
+                    crate::struct_padding!($name, None, None, [$($field_ty),+]) == 0
+                );
+
+                impl_known_layout!($name);
+
+                // SAFETY: By the checks above, `$name` is a struct with no
+                // padding, its fields have exactly the types `$($field_ty),+`,
+                // each of which is `Immutable`, `FromBytes`, and `IntoBytes`,
+                // and its constructor is a safe function which is visible at
+                // the call site. Thus:
+                // - `Immutable`: Every byte of a `$name` is a byte of one of
+                //   its fields, and a reference to a field does not permit
+                //   interior mutation of that field. Thus, a `&$name` does not
+                //   permit interior mutation of its referent.
+                // - `TryFromBytes`, `FromZeros`, and `FromBytes`: It is sound
+                //   to produce each field of a `$name` from any sequence of
+                //   initialized bytes. `$name`'s constructor is a safe
+                //   function, so any values of its fields' types make up a
+                //   bit-valid `$name`. That constructor is visible at the call
+                //   site, so the caller of this macro is already able to
+                //   construct a `$name` from any such values; these impls
+                //   expose no more than that. Thus, it is sound to produce a
+                //   `$name` from any sequence of initialized bytes, including
+                //   zeroed bytes, and for `is_safe` to unconditionally return
+                //   `true`.
+                // - `IntoBytes`: Every byte of a `$name` is a byte of one of
+                //   its fields, and every byte of each field is initialized.
+                #[allow(clippy::multiple_unsafe_ops_per_block)]
+                const _: () = unsafe {
+                    unsafe_impl!($name: Immutable, TryFromBytes, FromZeros, FromBytes, IntoBytes);
+                };
+            };
+        };
+    }
+
     /// Defines a module which implements `TryFromBytes`, `FromZeros`,
     /// `FromBytes`, and `IntoBytes` for a set of types from a module in
     /// `core::arch`.
@@ -1302,16 +1419,26 @@ mod simd {
     /// `$arch` is both the name of the defined module and the name of the
     /// module in `core::arch`, and `$typ` is the list of items from that module
     /// to implement `FromZeros`, `FromBytes`, and `IntoBytes` for.
+    ///
+    /// The justification in the comment on this module only covers packed SIMD
+    /// vectors, so every `$typ` must be one. A tuple struct of such vectors is
+    /// instead listed, after a `;`, as `$name($field_ty, ...)`, where each
+    /// `$field_ty` is the type of one of its fields and is itself listed as a
+    /// `$typ`.
     #[allow(unused_macros)] // `allow(unused_macros)` is needed because some
                             // target/feature combinations don't emit any impls
                             // and thus don't use this macro.
     macro_rules! simd_arch_mod {
-        ($(#[cfg $cfg:tt])* $(#[cfg_attr $cfg_attr:tt])? $arch:ident, $mod:ident, $($typ:ident),*) => {
+        (
+            $(#[cfg $cfg:tt])* $(#[cfg_attr $cfg_attr:tt])?
+            $arch:ident, $mod:ident, $($typ:ident),*
+            $(; $($name:ident($($field_ty:ident),+)),+)?
+        ) => {
             $(#[cfg $cfg])*
             #[cfg_attr(doc_cfg, doc(cfg $($cfg)*))]
             $(#[cfg_attr $cfg_attr])?
             mod $mod {
-                use core::arch::$arch::{$($typ),*};
+                use core::arch::$arch::{$($typ),* $(, $($name),+)?};
 
                 use crate::*;
                 impl_known_layout!($($typ),*);
@@ -1320,6 +1447,7 @@ mod simd {
                 const _: () = unsafe {
                     $( unsafe_impl!($typ: Immutable, TryFromBytes, FromZeros, FromBytes, IntoBytes); )*
                 };
+                $($( impl_for_tuple_struct!($name($($field_ty),+)); )+)?
             }
         };
     }
@@ -1378,13 +1506,31 @@ mod simd {
                     rust = "1.87.0",
                 ))))
             )]
-            aarch64, aarch64, float32x2_t, float32x4_t, float64x1_t, float64x2_t, int8x8_t, int8x8x2_t,
-            int8x8x3_t, int8x8x4_t, int8x16_t, int8x16x2_t, int8x16x3_t, int8x16x4_t, int16x4_t,
-            int16x8_t, int32x2_t, int32x4_t, int64x1_t, int64x2_t, poly8x8_t, poly8x8x2_t, poly8x8x3_t,
-            poly8x8x4_t, poly8x16_t, poly8x16x2_t, poly8x16x3_t, poly8x16x4_t, poly16x4_t, poly16x8_t,
-            poly64x1_t, poly64x2_t, uint8x8_t, uint8x8x2_t, uint8x8x3_t, uint8x8x4_t, uint8x16_t,
-            uint8x16x2_t, uint8x16x3_t, uint8x16x4_t, uint16x4_t, uint16x4x2_t, uint16x4x3_t,
-            uint16x4x4_t, uint16x8_t, uint32x2_t, uint32x4_t, uint64x1_t, uint64x2_t
+            aarch64, aarch64, float32x2_t, float32x4_t, float64x1_t, float64x2_t, int8x8_t,
+            int8x16_t, int16x4_t, int16x8_t, int32x2_t, int32x4_t, int64x1_t, int64x2_t, poly8x8_t,
+            poly8x16_t, poly16x4_t, poly16x8_t, poly64x1_t, poly64x2_t, uint8x8_t, uint8x16_t,
+            uint16x4_t, uint16x8_t, uint32x2_t, uint32x4_t, uint64x1_t, uint64x2_t;
+            int8x8x2_t(int8x8_t, int8x8_t),
+            int8x8x3_t(int8x8_t, int8x8_t, int8x8_t),
+            int8x8x4_t(int8x8_t, int8x8_t, int8x8_t, int8x8_t),
+            int8x16x2_t(int8x16_t, int8x16_t),
+            int8x16x3_t(int8x16_t, int8x16_t, int8x16_t),
+            int8x16x4_t(int8x16_t, int8x16_t, int8x16_t, int8x16_t),
+            poly8x8x2_t(poly8x8_t, poly8x8_t),
+            poly8x8x3_t(poly8x8_t, poly8x8_t, poly8x8_t),
+            poly8x8x4_t(poly8x8_t, poly8x8_t, poly8x8_t, poly8x8_t),
+            poly8x16x2_t(poly8x16_t, poly8x16_t),
+            poly8x16x3_t(poly8x16_t, poly8x16_t, poly8x16_t),
+            poly8x16x4_t(poly8x16_t, poly8x16_t, poly8x16_t, poly8x16_t),
+            uint8x8x2_t(uint8x8_t, uint8x8_t),
+            uint8x8x3_t(uint8x8_t, uint8x8_t, uint8x8_t),
+            uint8x8x4_t(uint8x8_t, uint8x8_t, uint8x8_t, uint8x8_t),
+            uint8x16x2_t(uint8x16_t, uint8x16_t),
+            uint8x16x3_t(uint8x16_t, uint8x16_t, uint8x16_t),
+            uint8x16x4_t(uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t),
+            uint16x4x2_t(uint16x4_t, uint16x4_t),
+            uint16x4x3_t(uint16x4_t, uint16x4_t, uint16x4_t),
+            uint16x4x4_t(uint16x4_t, uint16x4_t, uint16x4_t, uint16x4_t)
         );
     };
 }
