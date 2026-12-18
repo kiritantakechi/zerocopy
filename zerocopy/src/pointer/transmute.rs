@@ -401,12 +401,34 @@ const _: () = unsafe { unsafe_impl_for_transparent_wrapper!(pub T: ?Sized => Man
 // - `Unalign<T>` promises to have the same validity as `T`.
 #[allow(clippy::multiple_unsafe_ops_per_block)]
 const _: () = unsafe { unsafe_impl_for_transparent_wrapper!(pub T => Unalign<T>) };
-// SAFETY: `Unalign<T>` promises to have the same size and validity as `T`.
-// Given `u: &Unalign<T>`, it is already possible to obtain `let t =
-// u.try_deref().unwrap()`. Because `Unalign<T>` has the same size as `T`, the
-// returned `&T` must point to the same referent as `u`, and thus it must be
-// sound for these two references to exist at the same time since it's already
-// possible for safe code to get into this state.
+// SAFETY: Let `t: &T` and `u: &Unalign<T>` point to the same referent.
+// `SharedCompatible` requires that no safe code which operates on `t` and `u`
+// at the same time can cause undefined behavior.
+//
+// `Unalign<T>` is a struct whose only field is a `T`, so `t` refers to the
+// field of `*u`. `Unalign<T>` promises to have the same size and bit validity
+// as `T`, and to have `UnsafeCell`s covering the same byte ranges as `T`. Thus:
+// - `t` and `u` point to the same bytes, and permit interior mutation of the
+//   same subset of those bytes. While a shared reference is live, only the
+//   bytes of its referent which are inside of an `UnsafeCell` may be mutated
+//   [1]. Any mutation which is permitted by one of `t` and `u` is therefore
+//   also permitted by the other.
+// - Any value which is written to the referent via `t` is a bit-valid `T`, and
+//   is therefore a bit-valid `Unalign<T>`, and vice versa.
+// - `Unalign<T>` has no safety invariant beyond that of its field:
+//   `Unalign::new` and `Unalign::into_inner` are safe functions which move any
+//   `T` into an `Unalign<T>` and back without changing its bytes. A referent
+//   therefore satisfies the safety invariant of `Unalign<T>` exactly when the
+//   field which `t` refers to satisfies that of `T`.
+//
+// `Unalign::try_deref` and `Unalign`'s `Deref` impl produce a `&T` from a
+// `&Unalign<T>` by relying on these impls, so this proof cannot rely on them
+// being sound.
+//
+// [1] Per https://doc.rust-lang.org/1.97.0/reference/behavior-considered-undefined.html#r-undefined.alias:
+//
+//   `&T` must point to memory that is not mutated while they are live (except
+//   for data inside an `UnsafeCell<U>`)
 #[allow(clippy::multiple_unsafe_ops_per_block)]
 const _: () = unsafe { unsafe_impl_shared_compatible!(T => T, Unalign<T>) };
 
