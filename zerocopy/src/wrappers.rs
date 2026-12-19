@@ -237,11 +237,14 @@ impl<T> Unalign<T> {
     /// The caller must guarantee that `self` satisfies `align_of::<T>()`.
     #[inline(always)]
     pub const unsafe fn deref_unchecked(&self) -> &T {
-        // SAFETY: `Unalign<T>` is `repr(transparent)`, so there is a valid `T`
-        // at the same memory location as `self`. It has no alignment guarantee,
-        // but the caller has promised that `self` is properly aligned, so we
-        // know that it is sound to create a reference to `T` at this memory
-        // location.
+        // SAFETY: Since `Unalign` is `#[repr(C, packed)]` and its only field
+        // is a `T`, it has the same size and bit validity as `T`, and has
+        // `UnsafeCell`s covering the same byte ranges as `T`. Thus, there is a
+        // valid `T` at the same memory location as `self`, and a reference to
+        // that `T` permits the same interior mutation as `self` does.
+        // `Unalign<T>` has no alignment guarantee, but the caller has promised
+        // that `self` is properly aligned, so we know that it is sound to
+        // create a reference to `T` at this memory location.
         //
         // We use `mem::transmute` instead of `&*self.get_ptr()` because
         // dereferencing pointers is not stable in `const` on our current MSRV
